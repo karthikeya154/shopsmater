@@ -4,4 +4,5 @@ __pycache__/
 ai_agent_interface/node_modules/
 ai_agent_extension/node_modules
 ai_agent_extension/package-lock.json
-test/
+test/myvenv/
+__pycache__/

@@ -11,6 +11,35 @@ app = Flask(__name__)
 CORS(app)  # Enable CORS for React frontend
 socketio = SocketIO(app, cors_allowed_origins="*", logger=True, engineio_logger=True)
 
+
+def _normalize_content_to_text(content):
+    """Normalize LangChain/Gemini content payloads into plain text for frontend rendering."""
+    if isinstance(content, str):
+        return content
+
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                item_type = item.get("type")
+                if item_type == "text":
+                    parts.append(item.get("text", ""))
+                elif item_type in ("image", "image_url"):
+                    parts.append("[Image attached]")
+            elif isinstance(item, str):
+                parts.append(item)
+
+        normalized = "\n".join(part for part in parts if part)
+        if normalized:
+            return normalized
+
+    if isinstance(content, dict):
+        if content.get("type") == "text":
+            return content.get("text", "")
+        return json.dumps(content)
+
+    return str(content)
+
 @app.route('/chat', methods=['POST'])
 def chat():
     
@@ -83,8 +112,9 @@ def get_chat_state():
         
         # Extract messages and format them for frontend
         messages = []
-        if state.values.get("messages"): # type: ignore
-            for msg in state.values["messages"]: # type: ignore
+        state_values = state.get("values", {})
+        if state_values.get("messages"):
+            for msg in state_values["messages"]:
                 # Skip system messages
                 if hasattr(msg, 'type') and msg.type == 'system':
                     continue
@@ -214,6 +244,7 @@ def handle_chat_stream(data):
                             # Handle different message types
                             if hasattr(latest_message, 'content') and latest_message.content:
                                 content = latest_message.content
+                                content_text = _normalize_content_to_text(content)
                                 
                                 # Check if this is a browser tool message (only handle here, not in tool_calls)
                                 if (hasattr(latest_message, 'additional_kwargs') and 
@@ -253,20 +284,20 @@ def handle_chat_stream(data):
                                             })
                                 else:
                                     # Regular message content - check for duplicates more strictly
-                                    content_key = f"{node_name}_{content}"
+                                    content_key = f"{node_name}_{content_text}"
                                     if content_key not in sent_content and content_key not in global_content_tracking[global_key]:
                                         sent_content.add(content_key)
                                         global_content_tracking[global_key].add(content_key)
-                                        final_content = content
-                                        print(f"📤 Sending message: {content[:50]}...")
+                                        final_content = content_text
+                                        print(f"📤 Sending message: {content_text[:50]}...")
                                         emit('stream_update', {
                                             'thread_id': thread_id,
                                             'node': node_name,
-                                            'content': content,
+                                            'content': content_text,
                                             'type': 'message'
                                         })
                                     else:
-                                        print(f"🚫 Skipping duplicate content: {content[:50]}...")
+                                        print(f"🚫 Skipping duplicate content: {content_text[:50]}...")
                             elif hasattr(latest_message, 'tool_calls') and latest_message.tool_calls:
                                 # Handle tool calls - Only handle non-browser tools here
                                 for tool_call in latest_message.tool_calls:
@@ -481,7 +512,7 @@ def handle_browser_tool_result(data):
                                 if messages_list:
                                     latest_message = messages_list[-1]
                                     if hasattr(latest_message, 'content') and latest_message.content:
-                                        content = latest_message.content
+                                        content = _normalize_content_to_text(latest_message.content)
                                         content_key = f"{node_name}_{content}"
                                     
                                         # Only send if we haven't sent this content before (globally)

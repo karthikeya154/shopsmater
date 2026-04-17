@@ -1,6 +1,9 @@
 from typing import Annotated
 from typing_extensions import TypedDict
 from langchain_core.messages import BaseMessage
+from langchain_core.messages import AIMessage
+from langchain_core.messages import HumanMessage
+from langchain_core.messages import ToolMessage
 from langchain.chat_models import init_chat_model
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
@@ -13,7 +16,7 @@ from system_prompt import system_prompt
 # Load environment variables from .env file
 load_dotenv()
 # Initialize LLM
-llm = init_chat_model("gemini-2.0-flash", model_provider="google_genai")
+llm = init_chat_model("gemini-3-flash-preview", model_provider="google_genai")
 llm_with_tools = llm.bind_tools(all_tools)
 
 # Define state structure
@@ -82,7 +85,70 @@ def custom_tool_handler(state):
 # Graph setup
 graph_builder = StateGraph(State)
 
-graph_builder.add_node("chatbot", lambda state: {"messages": [llm_with_tools.invoke(state["messages"])]})
+def _coerce_to_message(response) -> BaseMessage:
+    """Ensure node output is always a LangChain message object."""
+    if isinstance(response, BaseMessage):
+        return response
+
+    # Tests may patch the model with MagicMock(content=...).
+    content = getattr(response, "content", response)
+    return AIMessage(content=str(content))
+
+
+def _tool_content_to_text(content) -> str:
+    """Convert ToolMessage content into plain text context for Gemini."""
+    if isinstance(content, str):
+        return content
+
+    if isinstance(content, list):
+        text_parts = []
+        for item in content:
+            if isinstance(item, dict):
+                item_type = item.get("type")
+                if item_type == "text":
+                    text_parts.append(item.get("text", ""))
+                elif item_type == "image_url":
+                    text_parts.append("[Image attached by tool]")
+        return "\n".join(part for part in text_parts if part)
+
+    return str(content)
+
+
+def _prepare_messages_for_gemini(messages: list) -> list[BaseMessage]:
+    """Prepare safe message history for Gemini by removing replayed function-call payloads.
+
+    Newer Gemini tool-calling expects thought signatures on replayed functionCall parts.
+    LangChain's normalized message history can drop that metadata, so we pass a safe,
+    text-only history into the model while preserving conversation meaning.
+    """
+    prepared: list[BaseMessage] = []
+
+    for msg in messages:
+        # Drop tool-call payloads from prior AI messages to avoid invalid functionCall replay.
+        if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
+            ai_text = msg.content if isinstance(msg.content, str) else ""
+            if ai_text:
+                prepared.append(AIMessage(content=ai_text))
+            continue
+
+        # Convert ToolMessage into plain user-visible context.
+        if isinstance(msg, ToolMessage):
+            prepared.append(HumanMessage(content=f"Tool result: {_tool_content_to_text(msg.content)}"))
+            continue
+
+        if isinstance(msg, BaseMessage):
+            prepared.append(msg)
+
+    return prepared
+
+
+def chatbot_node(state):
+    safe_messages = _prepare_messages_for_gemini(state["messages"])
+    raw_response = llm_with_tools.invoke(safe_messages)
+    return {"messages": [_coerce_to_message(raw_response)]}
+
+
+graph_builder.add_node("chatbot", chatbot_node)
 graph_builder.add_node("tools", custom_tool_handler)
 
 
@@ -153,6 +219,8 @@ def stream_agent(user_input, thread_id: str = "1"):
 
 # Keep the original function for backward compatibility
 def run_agent(user_input, thread_id: str = "1") -> str:
+    if not user_input:
+        raise ValueError("user_input cannot be empty")
     
     config = {"configurable": {"thread_id": thread_id}}
 
@@ -185,5 +253,14 @@ import json
 def get_state(thread_id: str = "1") -> dict:
     config = {"configurable": {"thread_id": thread_id}}
     current_state_snapshot = graph.get_state(config=config) # type: ignore
-    return (current_state_snapshot) # type: ignore
+    return {
+        "values": current_state_snapshot.values,
+        "next": current_state_snapshot.next,
+        "config": current_state_snapshot.config,
+        "metadata": current_state_snapshot.metadata,
+        "created_at": current_state_snapshot.created_at,
+        "parent_config": current_state_snapshot.parent_config,
+        "tasks": current_state_snapshot.tasks,
+        "interrupts": current_state_snapshot.interrupts,
+    }
   

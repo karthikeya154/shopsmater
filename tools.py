@@ -158,7 +158,7 @@ regular_tools = [
     duckduckgo_search_tool
 ]
 
-all_tools = browser_tools + regular_tools
+all_tools = browser_tools
 
 # Test if tools work correctly
 if __name__ == "__main__":
